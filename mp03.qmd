@@ -1,5 +1,896 @@
 ---
-title: "Mini-Project Placeholder"
+title: "STA 9750 Mini-Project 03: Where My People At?"
+format:
+  html:
+    code-fold: true
+    theme: minty
+editor: visual
+execute:
+  message: false
+  warning: false
 ---
 
-This is a placeholder for STA9750 Mini-Project 3. Check back soon for more!
+## Introduction
+
+As a travel writer for the New Colossus: An Atlas of American Communities, we are going to examine the Asian population within the NYC Metro area as well as other cities in the US. Why Asians? Being born and raised as an Indian-American in New York City, I wanted to dive deeper and understand more about my ethnic group. For the sake of this analysis we will be covering different groups within "Asian" such as Indian, Chinese, Filipino, Korean, etc. Some of the questions we are hoping to answer are "Where do Asian Americans live in NYC, down to the neighborhood? Where else in the US are they concentrated?". We will be using census data, NYC neighborhood maps, and PLUTO building records to achieve insights.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(stringr)
+library(httr2)
+library(fs)
+library(sf)
+library(tidycensus)
+library(gt)
+library(ggiraph)
+library(patchwork)
+library(glue)
+```
+
+## 1. Data Acquisition
+
+
+The following 6 tasks are involved with acquiring the necessary data to complete our analysis. This means retrieving an API Key for US Census data, caching downloads, pulling the sub-group of interest's data (Asian population), downloading NYC neighborhood data, joining neighborhoods with tracts (for ease of use), and downloading NYC building property data.
+
+### Task 0: Census API Key
+
+```{r}
+#| label: census-key
+#| eval: false
+tidycensus::census_api_key("insert API key here", install = TRUE)
+```
+
+### Variables of Interest
+
+```{r}
+#| label: acs-variables
+ACS_YEAR <- 2024
+
+ASIAN_VARIABLES <- c(
+  total = "B01003_001",
+  asian = "B02011_001",
+  asian_groups_tallied = "B02018_001",
+  chinese = "B02018_002",
+  japanese = "B02018_004",
+  korean = "B02018_005",
+  taiwanese = "B02018_008",
+  filipino = "B02018_012",
+  vietnamese = "B02018_019",
+  indian = "B02018_021",
+  bangladeshi = "B02018_022",
+  pakistani = "B02018_025"
+)
+
+NYC_COUNTIES <- c("New York", "Kings", "Queens", "Bronx", "Richmond")
+```
+
+```{r}
+#| label: acs-cache-helper
+get_acs_cached <- function(file_stub, ...) {
+  dir_name <- fs::path("data", "mp03")
+  file_name <- fs::path(dir_name, str_c(file_stub, ".rds"))
+
+  fs::dir_create(dir_name, recurse = TRUE)
+
+  if (!fs::file_exists(file_name)) {
+    acs_data <- get_acs(...)
+    saveRDS(acs_data, file_name)
+  }
+
+  readRDS(file_name)
+}
+```
+
+### Task 1: CBSA Population Breakdown
+
+```{r}
+#| label: task1-cbsa
+cbsa_asian <- get_acs_cached(
+  "cbsa_asian",
+  geography = "cbsa",
+  variables = ASIAN_VARIABLES,
+  year = ACS_YEAR,
+  survey = "acs5",
+  output = "wide",
+  geometry = TRUE
+) |>
+  select(GEOID, NAME, ends_with("E"), geometry) |>
+  rename_with(\(x) str_remove(x, "E$"), .cols = -c(GEOID, NAME, geometry))
+
+us_asian <- get_acs_cached(
+  "us_asian",
+  geography = "us",
+  variables = ASIAN_VARIABLES,
+  year = ACS_YEAR,
+  survey = "acs5",
+  output = "tidy"
+) |>
+  select(-moe) |>
+  pivot_wider(names_from = variable, values_from = estimate)
+```
+
+### Task 2: NYC Census Tract Population Breakdown
+
+```{r}
+#| label: task2-tracts
+nyc_tracts <- get_acs_cached(
+  "nyc_tracts_asian",
+  geography = "tract",
+  variables = ASIAN_VARIABLES,
+  state = "NY",
+  county = NYC_COUNTIES,
+  year = ACS_YEAR,
+  survey = "acs5",
+  output = "wide",
+  geometry = TRUE
+) |>
+  select(GEOID, NAME, ends_with("E"), geometry) |>
+  rename_with(\(x) str_remove(x, "E$"), .cols = -c(GEOID, NAME, geometry))
+```
+
+### Task 3: NYC Neighborhood Tabulation Areas
+
+```{r}
+#| label: task3-nta
+load_nyc_nta <- function() {
+  dir_name <- fs::path("data", "mp03")
+  zip_file <- fs::path(dir_name, "nynta2020.zip")
+  unzip_dir <- fs::path(dir_name, "nynta2020")
+
+  fs::dir_create(dir_name, recurse = TRUE)
+
+  if (!fs::file_exists(zip_file)) {
+    NTA_URL <- str_c(
+      "https://s-media.nyc.gov/agencies/dcp/assets/files/zip/data-tools/",
+      "bytes/neighborhood-tabulation-areas/nynta2020_26d.zip"
+    )
+    download.file(NTA_URL, destfile = zip_file, mode = "wb")
+  }
+
+  if (!fs::dir_exists(unzip_dir)) {
+    unzip(zip_file, exdir = unzip_dir)
+  }
+
+  shp_file <- fs::dir_ls(unzip_dir, recurse = TRUE, glob = "*.shp")
+
+  st_read(shp_file, quiet = TRUE) |>
+    select(
+      nta2020 = NTA2020,
+      nta_name = NTAName,
+      nta_type = NTAType,
+      boro_name = BoroName,
+      geometry
+    )
+}
+
+nyc_nta <- load_nyc_nta()
+```
+
+### Task 4: Aggregate Tract Data to the NTA Level
+
+```{r}
+#| label: task4-aggregate
+nyc_tracts_nta <- nyc_tracts |>
+  st_transform(st_crs(nyc_nta)) |>
+  st_join(
+    nyc_nta |> select(nta2020),
+    join = st_intersects,
+    largest = TRUE
+  )
+
+nta_population <- nyc_tracts_nta |>
+  st_drop_geometry() |>
+  group_by(nta2020) |>
+  summarize(across(total:pakistani, \(x) sum(x, na.rm = TRUE)))
+
+nyc_nta_population <- nyc_nta |>
+  left_join(nta_population, by = "nta2020")
+```
+
+### Task 5: NYC PLUTO
+
+```{r}
+#| label: task5-pluto
+load_nyc_pluto <- function() {
+  dir_name <- fs::path("data", "mp03")
+  file_name <- fs::path(dir_name, "nyc_pluto.csv")
+
+  fs::dir_create(dir_name, recurse = TRUE)
+
+  PLUTO_COLUMNS <- c(
+    "bbl", "borocode", "bct2020", "landuse", "bldgclass",
+    "lotarea", "bldgarea", "comarea", "resarea", "officearea",
+    "retailarea", "unitsres", "unitstotal", "numbldgs", "numfloors",
+    "yearbuilt", "latitude", "longitude"
+  )
+
+  if (!fs::file_exists(file_name)) {
+    ENDPOINT <- "https://data.cityofnewyork.us/resource/64uk-42ks.csv"
+
+    BATCH_SIZE <- 50000
+    OFFSET <- 0
+    END_OF_EXPORT <- FALSE
+    ALL_DATA <- list()
+
+    while (!END_OF_EXPORT) {
+      cat("Requesting items", OFFSET, "to", BATCH_SIZE + OFFSET, "\n")
+
+      resp <- request(ENDPOINT) |>
+        req_url_query(
+          `$select` = str_flatten(PLUTO_COLUMNS, ","),
+          `$order` = "bbl",
+          `$limit` = BATCH_SIZE,
+          `$offset` = OFFSET
+        ) |>
+        req_perform()
+
+      batch_data <- read_csv(
+        I(resp_body_string(resp)),
+        col_types = cols(.default = col_character())
+      )
+
+      ALL_DATA <- c(ALL_DATA, list(batch_data))
+
+      if (NROW(batch_data) != BATCH_SIZE) {
+        END_OF_EXPORT <- TRUE
+        cat("End of Data Export Reached\n")
+      } else {
+        OFFSET <- OFFSET + BATCH_SIZE
+      }
+    }
+
+    ALL_DATA <- bind_rows(ALL_DATA)
+
+    cat(
+      "Data export complete:", NROW(ALL_DATA), "rows and",
+      NCOL(ALL_DATA), "columns.\n"
+    )
+
+    write_csv(ALL_DATA, file_name)
+  }
+
+  read_csv(
+    file_name,
+    col_types = cols(
+      bbl = col_character(),
+      borocode = col_character(),
+      bct2020 = col_character(),
+      landuse = col_character(),
+      bldgclass = col_character(),
+      .default = col_double()
+    )
+  ) |>
+    mutate(
+      county_fips = case_when(
+        borocode == "1" ~ "061",
+        borocode == "2" ~ "005",
+        borocode == "3" ~ "047",
+        borocode == "4" ~ "081",
+        borocode == "5" ~ "085"
+      ),
+      GEOID = str_c("36", county_fips, str_sub(bct2020, 2, 7))
+    )
+}
+
+nyc_pluto <- load_nyc_pluto()
+```
+
+## 2. Exploratory Data Analysis
+
+### Combining PLUTO with the Census Tracts
+
+```{r}
+#| label: eda-combine
+tract_pluto <- nyc_pluto |>
+  filter(!is.na(GEOID)) |>
+  mutate(across(
+    c(officearea, resarea, comarea, bldgarea, unitsres, unitstotal),
+    \(x) replace_na(x, 0)
+  )) |>
+  group_by(GEOID) |>
+  summarize(across(
+    c(officearea, resarea, comarea, bldgarea, unitsres, unitstotal),
+    sum
+  ))
+
+tract_nta_lookup <- nyc_tracts_nta |>
+  st_drop_geometry() |>
+  select(GEOID, nta2020) |>
+  left_join(st_drop_geometry(nyc_nta), by = "nta2020")
+
+nyc_tract_data <- nyc_tracts |>
+  st_drop_geometry() |>
+  select(GEOID, NAME, total, asian) |>
+  left_join(tract_pluto, by = "GEOID") |>
+  left_join(tract_nta_lookup, by = "GEOID") |>
+  mutate(across(
+    c(officearea, resarea, comarea, bldgarea, unitsres, unitstotal),
+    \(x) replace_na(x, 0)
+  ))
+```
+
+### Q1: Which NYC census tract has the most office floor area in NYC?
+
+```{r}
+#| label: q1-office
+q1_top_office <- nyc_tract_data |>
+  slice_max(officearea, n = 1)
+
+q1_tract_name <- q1_top_office$NAME
+q1_nta_name <- q1_top_office$nta_name
+q1_office_area <- scales::comma(q1_top_office$officearea)
+```
+
+**The NYC census tract with the most office floor area is `r q1_tract_name` at `r q1_office_area` square feet**
+
+### Q2: Which NYC NTA has the most residential units?
+
+```{r}
+#| label: q2-units
+q2_nta_units <- nyc_tract_data |>
+  group_by(nta_name, boro_name) |>
+  summarize(unitsres = sum(unitsres), .groups = "drop") |>
+  slice_max(unitsres, n = 1)
+
+q2_nta_name <- q2_nta_units$nta_name
+q2_units <- scales::comma(q2_nta_units$unitsres)
+```
+
+**The NYC NTA with the most residential units is `r q2_nta_name` with `r q2_units` units**
+
+### Q3: Which NYC census tract has the highest population density?
+
+```{r}
+#| label: q3-density
+q3_by_area <- nyc_tract_data |>
+  filter(total > 0, resarea > 0) |>
+  mutate(density = total / resarea) |>
+  slice_max(density, n = 5) |>
+  select(NAME, nta_name, total, measure = resarea, density) |>
+  mutate(method = "Per Square Foot of Residential Space")
+
+q3_by_units <- nyc_tract_data |>
+  filter(total > 0, unitsres > 0) |>
+  mutate(density = total / unitsres) |>
+  slice_max(density, n = 5) |>
+  select(NAME, nta_name, total, measure = unitsres, density) |>
+  mutate(method = "Per Residential Unit")
+
+bind_rows(q3_by_area, q3_by_units) |>
+  group_by(method) |>
+  gt() |>
+  cols_label(
+    NAME = "Census Tract",
+    nta_name = "Neighborhood",
+    total = "Population",
+    measure = "Residential Sq. Ft. / Units",
+    density = "Population Density"
+  ) |>
+  fmt_number(columns = c(total, measure), decimals = 0) |>
+  fmt_number(columns = density, decimals = 3) |>
+  tab_header(title = "Most Densely Populated NYC Census Tracts")
+```
+
+**Census Tract 18.01 in Kings County, Sunset Park has the highest population density at 794 people per residential unit. This seems to not make sense, but if we look further, we see that location is actually a detention center (so a unit isn't like a standard house/apartment).**  
+
+### Q4: What 5 metro areas, other than NYC, have the largest share of Asian residents?
+
+```{r}
+#| label: q4-metros
+NYC_CBSA <- "35620"
+
+q4_top_metros <- cbsa_asian |>
+  st_drop_geometry() |>
+  filter(str_detect(NAME, "Metro Area"), GEOID != NYC_CBSA) |>
+  mutate(asian_share = asian / total) |>
+  slice_max(asian_share, n = 5) |>
+  select(NAME, total, asian, asian_share)
+
+q4_top_metros |>
+  gt() |>
+  cols_label(
+    NAME = "Metro Area",
+    total = "Total Population",
+    asian = "Asian Population",
+    asian_share = "Asian Share"
+  ) |>
+  fmt_number(columns = c(total, asian), decimals = 0) |>
+  fmt_percent(columns = asian_share, decimals = 1) |>
+  tab_header(title = "Metro Areas with the Largest Asian Population Share")
+```
+
+**Metro areas with the highest share of Asian residents are primarly in Hawaii and California, with Urban Honolulu having the highest in the US (61.4%).**
+
+### Q5: Distribution of Asian Ancestries in a Large Non-NYC Metro
+
+```{r}
+#| label: q5-ancestry
+Q5_METRO <- "San Francisco-Oakland-Fremont, CA Metro Area"
+
+q5_ancestry <- cbsa_asian |>
+  st_drop_geometry() |>
+  filter(NAME == Q5_METRO) |>
+  select(asian_groups_tallied, chinese:pakistani) |>
+  mutate(
+    other = asian_groups_tallied - (
+      chinese + japanese + korean + taiwanese + filipino +
+        vietnamese + indian + bangladeshi + pakistani
+    )
+  ) |>
+  select(-asian_groups_tallied) |>
+  pivot_longer(everything(), names_to = "ancestry", values_to = "count") |>
+  mutate(
+    ancestry = str_to_title(ancestry),
+    share = count / sum(count)
+  )
+
+ggplot(q5_ancestry, aes(x = reorder(ancestry, share), y = share)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Asian Ancestry Groups",
+    subtitle = Q5_METRO,
+    x = NULL,
+    y = "Share of Asian Groups Tallied",
+    caption = "Source: ACS 2020-2024 5-Year Estimates, Table B02018"
+  ) +
+  theme_minimal()
+```
+
+**I picked San Francisco-Oakland for this question. We can see the Asian ancestry is primarily Chinese (close to 38%), followed by Filipino and then Indian.**
+
+### Q6: What share of Asian Americans live in NY and other major metros?
+
+```{r}
+#| label: q6-share
+us_asian_total <- us_asian$asian
+
+q6_nyc_share <- scales::percent(sum(nyc_tracts$asian) / us_asian_total, 0.1)
+
+q6_metro_share <- cbsa_asian |>
+  st_drop_geometry() |>
+  mutate(us_share = asian / us_asian_total) |>
+  slice_max(asian, n = 10) |>
+  select(NAME, asian, us_share)
+
+q6_nyc_metro_share <- q6_metro_share |>
+  filter(str_detect(NAME, "New York")) |>
+  pull(us_share) |>
+  scales::percent(0.1)
+
+q6_metro_share |>
+  gt() |>
+  cols_label(
+    NAME = "Metro Area",
+    asian = "Asian Population",
+    us_share = "Share of All Asian Americans"
+  ) |>
+  fmt_number(columns = asian, decimals = 0) |>
+  fmt_percent(columns = us_share, decimals = 1) |>
+  tab_header(title = "Ten Metro Areas with the Most Asian Residents")
+```
+
+**About `r q6_nyc_share` of Asian Americans live in New York City (5 Boroughs) and about `r q6_nyc_metro_share` live in the greater NYC Metro area. The 2nd greatest population is located in the LA/Long Beach Metro Area.** 
+
+### Q7: Is the relationship between population and housing roughly linear?
+
+```{r}
+#| label: q7-linear
+q7_cor_units <- round(cor(nyc_tract_data$total, nyc_tract_data$unitsres), 2)
+
+G_q7 <- nyc_tract_data |>
+  mutate(
+    tooltip = glue(
+      "{NAME}\n{nta_name}\n",
+      "Population: {scales::comma(total)}\n",
+      "Residential Units: {scales::comma(unitsres)}"
+    )
+  ) |>
+  ggplot(aes(x = unitsres, y = total)) +
+  geom_point_interactive(aes(tooltip = tooltip, data_id = GEOID), alpha = 0.3) +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  geom_smooth(method = "loess", se = FALSE, color = "blue") +
+  scale_x_continuous(labels = scales::comma) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Population vs. Residential Units Across NYC Census Tracts",
+    subtitle = "Red: linear fit; Blue: LOESS smoother",
+    x = "Residential Units (PLUTO)",
+    y = "Population (ACS)"
+  ) +
+  theme_minimal()
+
+girafe(
+  ggobj = G_q7,
+  options = list(opts_hover(css = "fill:orange;stroke:black;"))
+)
+```
+
+**Yes, for the most part the correlation is roughly linear with a value of `r q7_cor_units`. This indicates a strong linear trend. However, the graph shows that the LOESS curve is quite similar to the regression line for smaller tracts, but at bigger tracts (above 7000 units) they are different.**
+
+### Q8: What are the NTAs with the highest buildings?
+
+```{r}
+#| label: q8-floors
+# The tallest building in NYC has 104 floors; larger values are data errors (343 floors doesn't exist).
+MAX_PLAUSIBLE_FLOORS <- 104
+
+nyc_pluto |>
+  filter(!is.na(numfloors), numfloors <= MAX_PLAUSIBLE_FLOORS) |>
+  inner_join(tract_nta_lookup, by = "GEOID") |>
+  group_by(nta_name, boro_name) |>
+  summarize(
+    max_floors = max(numfloors),
+    buildings_40_plus = sum(numfloors >= 40),
+    .groups = "drop"
+  ) |>
+  slice_max(max_floors, n = 10) |>
+  gt() |>
+  cols_label(
+    nta_name = "Neighborhood",
+    boro_name = "Borough",
+    max_floors = "Tallest Building (Floors)",
+    buildings_40_plus = "Buildings with 40+ Floors"
+  ) |>
+  fmt_number(columns = max_floors, decimals = 0) |>
+  tab_header(title = "NYC Neighborhoods with the Tallest Buildings")
+```
+
+**The NTA's with the highest buildings (by floor) are the Financial District, Midtown South, and Midtown Times Square. The tallest building is One World Trade Center in the Financial District with 104 floors.**
+
+### Q9: How does population density vary across NYC?
+
+```{r}
+#| label: q9-density-map
+SQ_FT_PER_SQ_MILE <- 5280^2
+
+nyc_tracts_nta |>
+  mutate(
+    area_sq_mi = as.numeric(st_area(geometry)) / SQ_FT_PER_SQ_MILE,
+    density = total / area_sq_mi
+  ) |>
+  ggplot(aes(fill = density)) +
+  geom_sf(color = NA) +
+  scale_fill_viridis_c(
+    trans = "sqrt",
+    labels = scales::comma,
+    name = "People per\nSquare Mile"
+  ) +
+  labs(
+    title = "Population Density Across NYC Census Tracts",
+    caption = "Source: ACS 2020-2024 5-Year Estimates"
+  ) +
+  theme_void()
+```
+
+**The map shows very high density in Manhattan, the Bronx, and parts of Queens. We also see much higher density in northern Brooklyn as opposed to southern. There is little population density in Staten Island and towards the coast (Long Beach/Rockaway) likely due to the suburban/less commercial residencies.**
+
+### Q10: How many New Yorkers live in 'primarily commercial' areas?
+
+```{r}
+#| label: q10-commercial
+# A tract is "primarily commercial" if over half its floor area is commercial.
+COMMERCIAL_THRESHOLD <- 0.5
+
+q10_commercial <- nyc_tract_data |>
+  filter(bldgarea > 0) |>
+  mutate(commercial_share = comarea / bldgarea) |>
+  filter(commercial_share > COMMERCIAL_THRESHOLD)
+
+q10_population <- scales::comma(sum(q10_commercial$total))
+q10_tracts <- nrow(q10_commercial)
+q10_pct_nyc <- scales::percent(
+  sum(q10_commercial$total) / sum(nyc_tract_data$total), 0.1
+)
+```
+
+**We work under the assumption that if more than half the floor area is commercial, then it is 'primarily commercial. Aproximately `r q10_population` residents live in `r q10_tracts` primarily commercial areas of NYC. The percentage of primarily commercial areas in NYC is `r q10_pct_nyc`.**
+
+## 3. Atlas Entry: Asian Americans
+
+Growing up in Forest Hills, Queens, I was always at the center of diversity. Our neighbors in our building were everything from Asian to Hispanic to African-American and so on. This was my norm, the true representation of NYC as a 'melting pot'. I grew up in an Indian household and we would regularly visit areas like Jackson Heights and New Hyde Park to shop for Indian-specific groceries, eat at Indian restaurants, and just visit family friends. I never really thought too deeply of it (probably since I was 5 years old), but it's interesting how convenient it was for my family to experience our culture so authentically even though it is almost 8000 miles away.
+
+It wasn't by purely chance though. Asians in general have been specifically settling in New York City, especially in the borough of Queens. The [1965 Immigration Act](https://www.saada.org/tides/article/legacies-of-the-1965-immigration-act) abolished national origin quotas which paved way for East Asian and South Asians to permanently settle in New York City. Manhattan was already crowded so Queens gave opportunity for affordable housing, which is why areas like Flushing became predominately Asian - 76% in 2024.
+
+To learn more about where the Asian community is populated, I analyzed US Census, NYC NTA, and PLUTO building records to do so. I created a map that describes the population share by area in NYC. About 1.4 million Asians reside in NYC, which 16.5% of the NYC population. This group is primarily based in Flushing-Willets Points, Chinatown, and parts of southern Brooklyn like Sunset Park east. 10.8% of all Asians in the US live in the NYC Metro area (surrounding areas included).
+
+```{r}
+#| label: atlas-map-nyc
+#| fig-height: 7
+# NTA type 0 is residential; other types are parks, airports, rail yards, etc.
+atlas_nyc <- nyc_nta_population |>
+  mutate(
+    asian_share = if_else(nta_type == "0", asian / total, NA),
+    tooltip = glue(
+      "{nta_name}, {boro_name}\n",
+      "Asian Residents: {scales::comma(asian)}\n",
+      "Asian Share: {scales::percent(asian_share, 0.1)}"
+    )
+  )
+
+atlas_nyc_labels <- atlas_nyc |>
+  filter(!is.na(asian_share)) |>
+  group_by(boro_name) |>
+  slice_max(asian_share, n = 1) |>
+  ungroup()
+
+G_atlas_nyc <- ggplot(atlas_nyc) +
+  geom_sf_interactive(
+    aes(fill = asian_share, tooltip = tooltip, data_id = nta2020),
+    color = "white",
+    linewidth = 0.1
+  ) +
+  geom_sf_label(
+    data = atlas_nyc_labels,
+    aes(label = nta_name),
+    size = 2.5,
+    label.size = 0.1
+  ) +
+  scale_fill_viridis_c(
+    labels = scales::percent,
+    na.value = "grey85",
+    name = "Asian Share\nof Residents"
+  ) +
+  labs(
+    title = "Asian New Yorkers by Neighborhood",
+    subtitle = "Labels mark the neighborhood with the highest Asian share in each borough",
+    caption = str_c(
+      "Source: ACS 2020-2024 5-Year Estimates (B02011); ",
+      "NYC DCP 2020 NTAs. Grey: non-residential areas."
+    )
+  ) +
+  theme_void()
+
+girafe(
+  ggobj = G_atlas_nyc,
+  options = list(opts_hover(css = "stroke:black;stroke-width:1.5;"))
+)
+```
+
+I wanted to take this a step further and analyze the other 90% of the Asian community that resides elsewhere in the United States. I created another map for this. I found that the Los Angeles Metro area contains 10.2% of the Asian population share - very similar to NYC. I also wanted to find the "most asian metro", which reveals itself as Honolulu, Hawaii with 61% of the population being Asian. This isn't a surprise however, since Asians were contracted as [laborers on plantations in Hawaii](https://www.loc.gov/classroom-materials/immigration/japanese/hawaii-life-in-a-plantation-society/) during the 19th and early 20th centuries.
+
+```{r}
+#| label: atlas-map-us
+#| fig-height: 8
+us_states <- get_acs_cached(
+  "us_states",
+  geography = "state",
+  variables = c(total = "B01003_001"),
+  year = ACS_YEAR,
+  survey = "acs5",
+  geometry = TRUE
+) |>
+  filter(NAME != "Puerto Rico") |>
+  tigris::shift_geometry() |>
+  st_simplify(dTolerance = 5000)
+
+atlas_us <- cbsa_asian |>
+  filter(!str_detect(NAME, ", PR ")) |>
+  mutate(
+    asian_share = asian / total,
+    metro_name = str_remove(NAME, ",.*"),
+    tooltip = glue(
+      "{NAME}\n",
+      "Asian Residents: {scales::comma(asian)}\n",
+      "Asian Share: {scales::percent(asian_share, 0.1)}"
+    )
+  ) |>
+  tigris::shift_geometry() |>
+  # Simplify boundaries (5 km tolerance) to keep the interactive map small
+  st_simplify(dTolerance = 5000)
+
+ASIAN_SHARE_SCALE <- scale_fill_viridis_c(
+  labels = scales::percent,
+  trans = "sqrt",
+  limits = c(0, max(atlas_us$asian_share)),
+  breaks = c(0.01, 0.05, 0.2, 0.4, 0.6),
+  name = "Asian Share\nof Residents"
+)
+
+G_us_map <- ggplot() +
+  geom_sf(data = us_states, fill = "grey95", color = "grey60") +
+  geom_sf_interactive(
+    data = atlas_us,
+    aes(fill = asian_share, tooltip = tooltip, data_id = GEOID),
+    color = NA
+  ) +
+  geom_sf(data = us_states, fill = NA, color = "grey60", linewidth = 0.2) +
+  ASIAN_SHARE_SCALE +
+  labs(
+    title = "Asian Americans Across U.S. Metro and Micro Areas",
+    subtitle = "Alaska and Hawaii are shifted and rescaled"
+  ) +
+  theme_void()
+
+G_us_bars <- atlas_us |>
+  st_drop_geometry() |>
+  slice_max(asian, n = 10) |>
+  mutate(metro_name = fct_reorder(metro_name, asian)) |>
+  ggplot(aes(
+    x = metro_name,
+    y = asian,
+    fill = asian_share,
+    tooltip = tooltip,
+    data_id = GEOID
+  )) +
+  geom_col_interactive() +
+  coord_flip() +
+  ASIAN_SHARE_SCALE +
+  scale_y_continuous(labels = scales::comma) +
+  labs(
+    title = "Ten Metro Areas with the Most Asian Residents",
+    x = NULL,
+    y = "Asian Residents",
+    caption = "Source: ACS 2020-2024 5-Year Estimates (B02011)"
+  ) +
+  theme_minimal() +
+  guides(fill = "none")
+
+G_us <- G_us_map / G_us_bars + plot_layout(heights = c(2, 1))
+
+girafe(
+  ggobj = G_us,
+  width_svg = 9,
+  height_svg = 9,
+  options = list(
+    opts_hover(css = "stroke:red;stroke-width:2;"),
+    opts_hover_inv(css = "opacity:0.4;")
+  )
+)
+```
+
+It's truly interesting how diverse New York City is. Jackson Heights is only 26% Asian, however its the "Indian Hub" that I grew up visiting. This shows that a community can be very culturally central but not the majority - a true definition of a 'melting pot'. 
+
+## 4. Extra Credit: Socioeconomic Profile of Asian Americans
+
+The Atlas entry looks mostly at where Asians live, but I wanted to further explore how they're doing. In order to do so, I looked at some other Census data tables like income, education, and place of birth. I found that median household income for Asian households was $116,503 whereas the national median is only $80,734. This is also supported by 57.7% of Asians over 25 having at least a Bachelor's compared to the national average of 35.7%. I also found that highest median household income for Asians to be in the San Jose-Santa Clara area - this directly correlates with Silicon Valley and the tech sector epicenter. The last piece of interesting information I found was that every Metro area had over 60% of Asian households being foreign-born (immigrants) whereas Honolulu was only 36% - this is likely due to the generations of plantation workers as mentioned earlier.
+
+```{r}
+#| label: ec2-variables
+# "D" tables are race iterations for the Asian alone population.
+SOCIO_VARIABLES <- c(
+  income_all = "B19013_001",
+  income_asian = "B19013D_001",
+  edu_all_total = "B15002_001",
+  edu_all_m_ba = "B15002_015",
+  edu_all_m_ma = "B15002_016",
+  edu_all_m_prof = "B15002_017",
+  edu_all_m_phd = "B15002_018",
+  edu_all_f_ba = "B15002_032",
+  edu_all_f_ma = "B15002_033",
+  edu_all_f_prof = "B15002_034",
+  edu_all_f_phd = "B15002_035",
+  edu_asian_total = "C15002D_001",
+  edu_asian_m_ba_plus = "C15002D_006",
+  edu_asian_f_ba_plus = "C15002D_011",
+  nativity_all_total = "B05002_001",
+  nativity_all_foreign = "B05002_013",
+  nativity_asian_total = "B06004D_001",
+  nativity_asian_foreign = "B06004D_005"
+)
+
+clean_socio <- function(socio_data) {
+  socio_data |>
+    select(-moe) |>
+    pivot_wider(names_from = variable, values_from = estimate) |>
+    mutate(
+      ba_plus_all = (
+        edu_all_m_ba + edu_all_m_ma + edu_all_m_prof + edu_all_m_phd +
+          edu_all_f_ba + edu_all_f_ma + edu_all_f_prof + edu_all_f_phd
+      ) / edu_all_total,
+      ba_plus_asian = (edu_asian_m_ba_plus + edu_asian_f_ba_plus) /
+        edu_asian_total,
+      foreign_all = nativity_all_foreign / nativity_all_total,
+      foreign_asian = nativity_asian_foreign / nativity_asian_total
+    ) |>
+    select(
+      GEOID, NAME, income_all, income_asian,
+      ba_plus_all, ba_plus_asian, foreign_all, foreign_asian
+    )
+}
+
+cbsa_socio <- get_acs_cached(
+  "cbsa_socio",
+  geography = "cbsa",
+  variables = SOCIO_VARIABLES,
+  year = ACS_YEAR,
+  survey = "acs5",
+  output = "tidy"
+) |>
+  clean_socio()
+
+us_socio <- get_acs_cached(
+  "us_socio",
+  geography = "us",
+  variables = SOCIO_VARIABLES,
+  year = ACS_YEAR,
+  survey = "acs5",
+  output = "tidy"
+) |>
+  clean_socio()
+
+top_asian_metros <- cbsa_asian |>
+  st_drop_geometry() |>
+  slice_max(asian, n = 10) |>
+  pull(GEOID)
+
+socio_compare <- cbsa_socio |>
+  filter(GEOID %in% top_asian_metros) |>
+  mutate(NAME = str_remove(NAME, ",.*")) |>
+  arrange(desc(income_asian)) |>
+  bind_rows(us_socio |> mutate(NAME = "United States"))
+```
+
+```{r}
+#| label: ec2-table
+socio_compare |>
+  select(-GEOID) |>
+  gt() |>
+  tab_header(
+    title = "Asian Residents Compared with All Residents",
+    subtitle = "Ten metro areas with the most Asian residents, plus the U.S."
+  ) |>
+  tab_spanner(
+    label = "Median Household Income",
+    columns = c(income_all, income_asian)
+  ) |>
+  tab_spanner(
+    label = "Bachelor's Degree or Higher (25+)",
+    columns = c(ba_plus_all, ba_plus_asian)
+  ) |>
+  tab_spanner(
+    label = "Foreign-Born",
+    columns = c(foreign_all, foreign_asian)
+  ) |>
+  cols_label(
+    NAME = "Area",
+    income_all = "All",
+    income_asian = "Asian",
+    ba_plus_all = "All",
+    ba_plus_asian = "Asian",
+    foreign_all = "All",
+    foreign_asian = "Asian"
+  ) |>
+  fmt_currency(columns = c(income_all, income_asian), decimals = 0) |>
+  fmt_percent(
+    columns = c(ba_plus_all, ba_plus_asian, foreign_all, foreign_asian),
+    decimals = 1
+  ) |>
+  tab_source_note(str_c(
+    "Source: ACS 2020-2024 5-Year Estimates (B19013, B19013D, B15002, ",
+    "C15002D, B05002, B06004D). Asian columns cover Asian alone residents."
+  ))
+```
+
+```{r}
+#| label: ec2-income-plot
+#| fig-height: 5
+socio_compare |>
+  mutate(NAME = fct_reorder(NAME, income_asian)) |>
+  ggplot(aes(y = NAME)) +
+  geom_segment(aes(x = income_all, xend = income_asian, yend = NAME),
+    color = "grey60"
+  ) +
+  geom_point(aes(x = income_all, color = "All Residents"), size = 3) +
+  geom_point(aes(x = income_asian, color = "Asian Residents"), size = 3) +
+  scale_x_continuous(labels = scales::dollar) +
+  scale_color_manual(
+    values = c("All Residents" = "grey40", "Asian Residents" = "steelblue"),
+    name = NULL
+  ) +
+  labs(
+    title = "Median Household Income",
+    subtitle = "Asian households vs. all households",
+    x = "Median Household Income (2024 Dollars)",
+    y = NULL,
+    caption = "Source: ACS 2020-2024 5-Year Estimates (B19013, B19013D)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+Claude was utilized during this project to write code involved with acquisition,cleaning, and analysis of the data. It was also used to enhance presentation and explain any unknown concepts. Any non-code text was written by myself.
+:::
