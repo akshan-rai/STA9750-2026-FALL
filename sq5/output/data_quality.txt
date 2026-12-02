@@ -1,0 +1,15 @@
+List of 10
+ $ persons_raw              : int 112072
+ $ persons_dedup            : int 112072
+ $ person_injury            : tibble [3 × 2] (S3: tbl_df/tbl/data.frame)
+  ..$ person_injury: chr [1:3] "Injured" "Killed" "Unspecified"
+  ..$ n            : int [1:3] 97010 1010 14052
+ $ persons_injured_or_killed: int 98020
+ $ complaint_unknown        : int 2520
+ $ crashes_raw              : int 812341
+ $ crash_coord_ok_share     : num 0.92
+ $ persons_matched_to_crash : int 98020
+ $ geo_source               : tibble [3 × 2] (S3: tbl_df/tbl/data.frame)
+  ..$ geo_source: chr [1:3] "coordinates" "none" "zip_fallback"
+  ..$ n         : int [1:3] 92187 3519 2314
+ $ pt_vs_zip_agree          : num 0.919
