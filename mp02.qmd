@@ -4,8 +4,6 @@ format: html
 editor: visual
 ---
 
-
-
 ## 1. Data Acquisition
 
 ### Task 1a: State Electricity Profiles
@@ -504,7 +502,6 @@ least_common_fuel <- NTD_ENERGY |>
 
 **The least commonly used fuel source for US public transit would be `r least_common_fuel`.**
 
-
 ## 4. Data Analysis
 
 ### Task 5: Calculate Emissions
@@ -839,7 +836,6 @@ AGENCY_EMISSIONS |>
 **Overall Winner:** City of Glendale (CA) - 8.69
 
 *This metric was calculated by dividing each agency's total emissions from its comparable driving emissions (as used in award 2). The result is a ratio (since this allows comparison between different size groups). A value of 1 indicates actual emissions were the same as driving emissions. We then picked the highest ratio. Our reference value was the median ratio of all medium-large agencies, which was 2.50*
-
 
 #### **How Do Agencies Improve These Numbers?**
 

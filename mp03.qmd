@@ -30,7 +30,6 @@ library(glue)
 
 ## 1. Data Acquisition
 
-
 The following 6 tasks are involved with acquiring the necessary data to complete our analysis. This means retrieving an API Key for US Census data, caching downloads, pulling the sub-group of interest's data (Asian population), downloading NYC neighborhood data, joining neighborhoods with tracts (for ease of use), and downloading NYC building property data.
 
 ### Task 0: Census API Key
@@ -372,7 +371,7 @@ bind_rows(q3_by_area, q3_by_units) |>
   tab_header(title = "Most Densely Populated NYC Census Tracts")
 ```
 
-**Census Tract 18.01 in Kings County, Sunset Park has the highest population density at 794 people per residential unit. This seems to not make sense, but if we look further, we see that location is actually a detention center (so a unit isn't like a standard house/apartment).**  
+**Census Tract 18.01 in Kings County, Sunset Park has the highest population density at 794 people per residential unit. This seems to not make sense, but if we look further, we see that location is actually a detention center (so a unit isn't like a standard house/apartment).**
 
 ### Q4: What 5 metro areas, other than NYC, have the largest share of Asian residents?
 
@@ -472,7 +471,7 @@ q6_metro_share |>
   tab_header(title = "Ten Metro Areas with the Most Asian Residents")
 ```
 
-**About `r q6_nyc_share` of Asian Americans live in New York City (5 Boroughs) and about `r q6_nyc_metro_share` live in the greater NYC Metro area. The 2nd greatest population is located in the LA/Long Beach Metro Area.** 
+**About `r q6_nyc_share` of Asian Americans live in New York City (5 Boroughs) and about `r q6_nyc_metro_share` live in the greater NYC Metro area. The 2nd greatest population is located in the LA/Long Beach Metro Area.**
 
 ### Q7: Is the relationship between population and housing roughly linear?
 
@@ -741,11 +740,11 @@ girafe(
 )
 ```
 
-It's truly interesting how diverse New York City is. Jackson Heights is only 26% Asian, however its the "Indian Hub" that I grew up visiting. This shows that a community can be very culturally central but not the majority - a true definition of a 'melting pot'. 
+It's truly interesting how diverse New York City is. Jackson Heights is only 26% Asian, however its the "Indian Hub" that I grew up visiting. This shows that a community can be very culturally central but not the majority - a true definition of a 'melting pot'.
 
 ## 4. Extra Credit: Socioeconomic Profile of Asian Americans
 
-The Atlas entry looks mostly at where Asians live, but I wanted to further explore how they're doing. In order to do so, I looked at some other Census data tables like income, education, and place of birth. I found that median household income for Asian households was $116,503 whereas the national median is only $80,734. This is also supported by 57.7% of Asians over 25 having at least a Bachelor's compared to the national average of 35.7%. I also found that highest median household income for Asians to be in the San Jose-Santa Clara area - this directly correlates with Silicon Valley and the tech sector epicenter. The last piece of interesting information I found was that every Metro area had over 60% of Asian households being foreign-born (immigrants) whereas Honolulu was only 36% - this is likely due to the generations of plantation workers as mentioned earlier.
+The Atlas entry looks mostly at where Asians live, but I wanted to further explore how they're doing. In order to do so, I looked at some other Census data tables like income, education, and place of birth. I found that median household income for Asian households was \$116,503 whereas the national median is only \$80,734. This is also supported by 57.7% of Asians over 25 having at least a Bachelor's compared to the national average of 35.7%. I also found that highest median household income for Asians to be in the San Jose-Santa Clara area - this directly correlates with Silicon Valley and the tech sector epicenter. The last piece of interesting information I found was that every Metro area had over 60% of Asian households being foreign-born (immigrants) whereas Honolulu was only 36% - this is likely due to the generations of plantation workers as mentioned earlier.
 
 ```{r}
 #| label: ec2-variables
