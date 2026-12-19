@@ -51,7 +51,7 @@ All of our data comes from public APIs, and our code downloads every file from s
 
 Since these tables are super large, the API is unable to return everything in a single request - therefore with the help of Claude I was able to create a helper function that requests one month at a time, pages through the results within each month, and saves each month.
 
-For neighborhoods I used the MODZCTA boundaries from NYC open data - essentially these boundaries divide the five boroughs into 178 distinct polygons. This is the city's version of ZIP code areas, they also combine some small ZIP codes. Neighborhood income and population come from the American Community Survey of 2019-2023 5-year estimates.
+For neighborhoods I used the MODZCTA boundaries from NYC open data - essentially these boundaries divide the five boroughs into 177 distinct polygons. This is the city's version of ZIP code areas, they also combine some small ZIP codes. Neighborhood income and population come from the American Community Survey of 2019-2023 5-year estimates.
 
 For roads I used the city's street centerline file, which describes every street segment in NYC. This includes it's road type (highway vs. street), speed limit, number of lanes, and whether it is a truck route.
 
@@ -216,7 +216,7 @@ if (!file_exists(puma_file)) {
 
 ## Data Cleaning and Integration
 
-I believe the most important cleaning decision I made was on how to define a "severe" injury, since the data does not have a single serious-injury column. What I chose to do was to count a person as severely injured if they were killed, if the police officer recorded a serious complaint, or if they were unconscious at the accident scene. I didn't use death alone since only about 1% of the cases ended in fatalities - far too few for our model.We started off with 112,702 pedestrian and cyclist records, but only 98,020 were actually injured or killed, the rest were listed unspecified so I just dropped them for the sake of this task.
+I believe the most important cleaning decision I made was on how to define a "severe" injury, since the data does not have a single serious-injury column. What I chose to do was to count a person as severely injured if they were killed, if the police officer recorded a serious complaint, or if they were unconscious at the accident scene. I didn't use death alone since only about 1% of the cases ended in fatalities - far too few for our model. We started off with 112,072 pedestrian and cyclist records, but only 98,020 were actually injured or killed, the rest were listed unspecified so I just dropped them for the sake of this task.
 
 The next part was to join each person to their crash and then place the crash in a NYC neighborhood. I had Claude help me convert the crash coordinates to points and then we checked which MODZCTA polygon each point fell inside - that's our "neighborhood". If the crash didn't have coordinates, I just used the ZIP code that was typed into the crash report.
 
@@ -544,7 +544,7 @@ d |>
   labs(x = "Neighborhood median income quintile (1 = lowest)", y = "Severe or fatal share")
 ```
 
-Severity and income have a strange relationship - it forms a U-shape. The lowest fifth of neighborhoods by income has the highest severe share (11.2%), the middle three are lower (9.3-9.8%), and the highest fifth by incomer rises (10.7%). One key note though is that the poorest fifth is in the Bronx, while the richest is in Manhattan. This means severity could possibly be influenced by the difference in characteristics of both boroughs.
+Severity and income have a strange relationship - it forms a U-shape. The lowest fifth of neighborhoods by income has the highest severe share (11.2%), the middle three are lower (9.3-9.8%), and the highest fifth by income rises (10.7%). One key note though is that the poorest fifth is in the Bronx, while the richest is in Manhattan. This means severity could possibly be influenced by the difference in characteristics of both boroughs.
 
 ```{r}
 #| label: eda-density
@@ -560,7 +560,7 @@ d |>
              severe = "Severe or fatal", killed = "Killed")
 ```
 
-Density on the other hand, shows two opposite trends. The share of severe injuries is highest in the densest neighborhoods (11.2% vs 9.9%), but the share of killed is the opposite - 1.39% in the lease dense areas and only 0.8% in the densest. This could be due to the fact that traffic in dense areas is much more congested and slow, so a crash can still cause injuries but are less likely to result in death.
+Density on the other hand, shows two opposite trends. The share of severe injuries is highest in the densest neighborhoods (11.2% vs 9.9%), but the share of killed is the opposite - 1.39% in the least dense areas and only 0.8% in the densest. This could be due to the fact that traffic in dense areas is much more congested and slow, so a crash can still cause injuries but are less likely to result in death.
 
 ```{r}
 #| label: eda-road
@@ -659,7 +659,7 @@ or_all <- imap_dfr(models, or_table)
 
 ### Model Comparison
 
-As we can see, adding neighborhood income and density did not improve the model. The AIC went slightly up from 57,925 to 57,927, and the likelihood-ratio test (which compared M1 and M2) has a p-value of 0.33, which is quite high and indicates likelihood due to random chance. However, adding the road variables lowered the AIC by about 115, and the the p-value was highly significant (p<.0001).
+As we can see, adding neighborhood income and density did not improve the model. The AIC went slightly up from 57,925 to 57,927, and the likelihood-ratio test (which compared M1 and M2) has a p-value of 0.33, which is quite high and indicates likelihood due to random chance. However, adding the road variables lowered the AIC by about 115, and the p-value was highly significant (p<.0001).
 
 ```{r}
 #| label: model-fit
@@ -724,6 +724,21 @@ Speed limit only mattered for deaths - roads above 30 mph have about the same od
 ### Answer to the Specific Question
 
 I definitely have a mixed answer to my specific question. Neighborhood characteristics like median income and population density do not predict injury severity once crash-level factors are taken into account. Road characteristics do, however. Crashes on highways/ramps, roads with higher speed limits, and roads with more lanes are more likely to be fatal. So place does matter, but not the neighborhood itself, more so the road type.
+
+### Connection to the Overarching Question
+
+```{r}
+#| label: crash-factors
+or_all |>
+  filter(model == "m3",
+         str_detect(term, "person_type|age_grp65|time_band|veh_class|contrib")) |>
+  mutate(ci = sprintf("%.2f (%.2f to %.2f)", odds_ratio, conf.low, conf.high)) |>
+  select(term, ci) |>
+  gt() |>
+  cols_label(term = "Crash-level term", ci = "Severe or fatal: OR (95% CI)")
+```
+
+So the table above shows the crash-level odds ratios from Model 3. Collide-oscope's overall question was which factors predict how badly a pedestrian or cyclist is hurt. I would say that my results from the analysis suggest that road environment is a highly important factor. Neighborhood income and population density surprisingly turned out to be not important whatsoever. I found that compared to being hit by a car, hit by a truck or bus raised the odds of severe injury by roughly 2.4 times. Crashes with recorded unsafe speed or driver impairment (DUI) increased the odds by 1.8 times. Also, crashes between midnight and 5am were 1.9 times the odds of crashes in the middle of the day (think empty roads vs. congested roads). Many of these come down to two things: how much energy is involved in the impact, as well as how vulnerable the person who was hit is.
 
 ### Limitations
 
