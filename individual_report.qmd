@@ -1,0 +1,734 @@
+---
+title: "Neighborhood and Road Characteristics and Pedestrian/Cyclist Injury Severity in NYC"
+subtitle: "STA 9750 Individual Report: Collide-oscope"
+author: "Akshan Rai"
+format:
+  html:
+    code-fold: true
+    toc: true
+execute:
+  message: false
+  warning: false
+---
+
+
+We are team Collide-oscope and the purpose of this report is to analyze what makes a pedestrian or cyclist crash crash end in a serious injury vs. a minor one. Each year, tens of thousands of individuals are struck by vehicles with varying injuries - some with scratches & bruises, some with concussions, and others unfortunately result in death. Each team member will analyze a different specific question and report their findings. For this project, I chose to analyze if neighborhood characteristics played a factor in predicting injury severity - that is, does location matter when controlling for crash-level factors.
+
+
+## Introduction
+
+There are essentially two different ways that location could affect the severity of injury. The first is the characteristics of the neighborhood. Lower-income neighborhoods are more prone to poorer street lighting, less traffic enforcement, broken stop signs/lights - all of which can make the same crash a bit more dangerous. Population density can go either way. Crowded neighborhoods may cause more people to be on the street or more traffic, which leads to slower movement (less likely for a severe crash).
+
+The second way would be by looking at the road type. A car that is traveling 60+ mph on a highway would result in a much more violent crash compared to a car traveling 15 mph on an inside street.
+
+NYC's Vision Zero program spends most of its money on redesigning streets: lowering speed limits, narrowing roads, and adding bike lanes. This is important because if severity of injury is mainly driven by road design, than that would be right place to invest money (to reduce the number of accidents). If its more so about neighborhood income, than investing money into more traffic enforcement could be a better option.
+
+In order to make a proper decision, I built a few different models for analysis. One model contained only crash-level factors, then the same model along with neighborhood income and population density, and lastly a model that also added road characteristics. Comparing the three models shows us how much insight each group of variables adds.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(httr2)
+library(fs)
+library(sf)
+library(tidycensus)
+library(gt)
+
+DATA_DIR <- path("data", "sq5")
+dir_create(DATA_DIR, recurse = TRUE)
+sf_use_s2(FALSE)
+NY_CRS <- 2263  # NY State Plane Long Island, feet
+
+START <- "2019-01-01"
+END   <- "2026-01-01"
+
+theme_set(theme_minimal(base_size = 12))
+```
+
+## Data Acquisition
+
+All of our data comes from public APIs, and our code downloads every file from scratch. The core of our data comes from NYC's Motor Vehicle Collision. The Persons table has one row for every person involved in a reported crash, including whether they were injured or killed, the type of injury, and their state of consciousness (intoxicated etc.). I then decided to filter it to keep only pedestrians and bicyclists. The Crashes table has one row per crash including the date, time, coordinates, ZIP code, vehicle types, and contributing factors. The two tables were then joined on collision_id. The team decided to only use crashes from January 2019 to December 2025.
+
+Since these tables are super large, the API is unable to return everything in a single request - therefore with the help of Claude I was able to create a helper function that requests one month at a time, pages through the results within each month, and saves each month.
+
+For neighborhoods I used the MODZCTA boundaries from NYC open data - essentially these boundaries divide the five boroughs into 178 distinct polygons. This is the city's version of ZIP code areas, they also combine some small ZIP codes. Neighborhood income and population come from the American Community Survey of 2019-2023 5-year estimates.
+
+For roads I used the city's street centerline file, which describes every street segment in NYC. This includes it's road type (highway vs. street), speed limit, number of lanes, and whether it is a truck route.
+
+I also downloaded the Neighborhood Financial Health dataset which reports median income at different locations. I actually did not end up using it in the model but it was more so a check on survey income values.
+
+I originally planned to use the Vehicles table too but the API was really slow, and since the Crashes table already records the type of the first vehicle involved, I chose to leave it out.
+
+```{r}
+#| label: download
+# Socrata loader: monthly windows, paged, cached per month
+socrata_monthly <- function(dataset_id, name, where_extra = NULL,
+                            select_cols = NULL, page_size = 50000) {
+  final_file <- path(DATA_DIR, paste0(name, ".csv"))
+  if (file_exists(final_file)) {
+    return(read_csv(final_file, col_types = cols(.default = col_character())))
+  }
+  chunk_dir <- path(DATA_DIR, paste0(name, "_chunks"))
+  dir_create(chunk_dir)
+  base_url <- paste0("https://data.cityofnewyork.us/resource/", dataset_id, ".csv")
+  bounds <- seq(as.Date(START), as.Date(END), by = "month")
+
+  for (i in seq_len(length(bounds) - 1)) {
+    chunk_file <- path(chunk_dir, paste0(format(bounds[i], "%Y-%m"), ".csv"))
+    if (file_exists(chunk_file)) next
+    where <- sprintf("crash_date >= '%sT00:00:00' AND crash_date < '%sT00:00:00'",
+                     bounds[i], bounds[i + 1])
+    if (!is.null(where_extra)) where <- paste(where, "AND", where_extra)
+
+    pages <- list(); offset <- 0
+    repeat {
+      req <- request(base_url) |>
+        req_url_query(`$where` = where, `$order` = ":id",
+                      `$limit` = page_size, `$offset` = offset)
+      if (!is.null(select_cols)) {
+        req <- req_url_query(req, `$select` = paste(select_cols, collapse = ","))
+      }
+      page <- req |>
+        req_timeout(180) |>
+        req_retry(max_tries = 6, retry_on_failure = TRUE,
+                  is_transient = \(r) resp_status(r) %in% c(429, 500, 502, 503, 504),
+                  backoff = \(n) 2^n) |>
+        req_perform() |>
+        resp_body_string() |>
+        I() |> read_csv(col_types = cols(.default = col_character()))
+      pages[[length(pages) + 1]] <- page
+      if (nrow(page) < page_size) break
+      offset <- offset + page_size
+      Sys.sleep(0.3)
+    }
+    bind_rows(pages) |> write_csv(chunk_file)
+    message(name, ": ", format(bounds[i], "%Y-%m"))
+  }
+
+  out <- dir_ls(chunk_dir, glob = "*.csv") |>
+    map(\(f) read_csv(f, col_types = cols(.default = col_character()))) |>
+    bind_rows()
+  write_csv(out, final_file)
+  out
+}
+
+# Socrata loader for non-dated GeoJSON layers
+socrata_geojson <- function(dataset_id, name, select_cols = NULL, page_size = 50000) {
+  final_file <- path(DATA_DIR, paste0(name, ".gpkg"))
+  if (file_exists(final_file)) return(st_read(final_file, quiet = TRUE))
+  base_url <- paste0("https://data.cityofnewyork.us/resource/", dataset_id, ".geojson")
+  pages <- list(); offset <- 0
+  repeat {
+    req <- request(base_url) |>
+      req_url_query(`$order` = ":id", `$limit` = page_size, `$offset` = offset)
+    if (!is.null(select_cols)) {
+      req <- req_url_query(req, `$select` = paste(select_cols, collapse = ","))
+    }
+    txt <- req |>
+      req_timeout(300) |>
+      req_retry(max_tries = 6, retry_on_failure = TRUE,
+                is_transient = \(r) resp_status(r) %in% c(429, 500, 502, 503, 504),
+                backoff = \(n) 2^n) |>
+      req_perform() |>
+      resp_body_string()
+    page <- st_read(txt, quiet = TRUE)
+    pages[[length(pages) + 1]] <- page
+    message(name, ": ", offset + nrow(page))
+    if (nrow(page) < page_size) break
+    offset <- offset + page_size
+  }
+  out <- bind_rows(pages)
+  st_write(out, final_file, quiet = TRUE, delete_dsn = TRUE)
+  out
+}
+
+# 1. NYC Motor Vehicle Collisions --------------------------------------------
+persons <- socrata_monthly(
+  "f55k-p6yu", "persons_ped_bike",
+  where_extra = "person_type in ('Pedestrian', 'Bicyclist')"
+)
+
+crashes <- socrata_monthly(
+  "h9gi-nx95", "crashes",
+  select_cols = c("collision_id", "crash_date", "crash_time", "borough", "zip_code",
+                  "latitude", "longitude", "on_street_name", "cross_street_name",
+                  "off_street_name",
+                  "number_of_pedestrians_injured", "number_of_pedestrians_killed",
+                  "number_of_cyclist_injured", "number_of_cyclist_killed",
+                  paste0("contributing_factor_vehicle_", 1:5),
+                  "vehicle_type_code1", "vehicle_type_code2",
+                  paste0("vehicle_type_code_", 3:5))
+)
+
+# Vehicles table (bm4k-52h4) not used: vehicle body type from crashes$vehicle_type_code1
+
+# 2. Neighborhood geography: MODZCTA polygons --------------------------------
+modzcta <- socrata_geojson("pri4-ifjk", "modzcta")
+
+# 3. Street centerline (CSCL): road type, lanes, posted speed ----------------
+centerline <- socrata_geojson(
+  "inkn-q76z", "centerline",
+  select_cols = c("the_geom", "physicalid", "rw_type", "posted_speed",
+                  "number_travel_lanes", "number_total_lanes", "streetwidth",
+                  "trafdir", "truck_route_type", "bike_lane", "boroughcode",
+                  "full_street_name", "status")
+)
+
+# 4. ACS 5-year (2019-2023) by ZCTA ------------------------------------------
+acs_file <- path(DATA_DIR, "acs_zcta_2023.csv")
+if (!file_exists(acs_file)) {
+  acs <- get_acs(
+    geography = "zcta",
+    variables = c(med_income = "B19013_001",
+                  pop        = "B01003_001",
+                  hh_total   = "B08201_001",
+                  hh_no_car  = "B08201_002",
+                  pov_denom  = "B17001_001",
+                  pov_below  = "B17001_002"),
+    year = 2023, survey = "acs5", output = "wide"
+  )
+  write_csv(acs, acs_file)
+}
+
+# 5. Neighborhood Financial Health (PUMA-level median income, cross-check) ----
+nfh_file <- path(DATA_DIR, "nfh.csv")
+if (!file_exists(nfh_file)) {
+  request("https://data.cityofnewyork.us/resource/r3dx-pew9.csv") |>
+    req_url_query(`$select` = "year_published,puma,borough,neighborhoods,median_income,nyc_poverty_rate",
+                  `$group`  = "year_published,puma,borough,neighborhoods,median_income,nyc_poverty_rate",
+                  `$limit`  = 50000) |>
+    req_retry(max_tries = 6, retry_on_failure = TRUE,
+              is_transient = \(r) resp_status(r) %in% c(429, 500, 502, 503, 504),
+              backoff = \(n) 2^n) |>
+    req_perform() |>
+    resp_body_string() |>
+    read_csv(col_types = cols(.default = col_character())) |>
+    write_csv(nfh_file)
+}
+
+# PUMA polygons (2010 PUMAs, matching NFH)
+puma_file <- path(DATA_DIR, "puma_ny_2010.gpkg")
+if (!file_exists(puma_file)) {
+  tigris::pumas(state = "NY", year = 2019, cb = TRUE, progress_bar = FALSE) |>
+    st_write(puma_file, quiet = TRUE, delete_dsn = TRUE)
+}
+```
+
+## Data Cleaning and Integration
+
+I believe the most important cleaning decision I made was on how to define a "severe" injury, since the data does not have a single serious-injury column. What I chose to do was to count a person as severely injured if they were killed, if the police officer recorded a serious complaint, or if they were unconscious at the accident scene. I didn't use death alone since only about 1% of the cases ended in fatalities - far too few for our model.We started off with 112,702 pedestrian and cyclist records, but only 98,020 were actually injured or killed, the rest were listed unspecified so I just dropped them for the sake of this task.
+
+The next part was to join each person to their crash and then place the crash in a NYC neighborhood. I had Claude help me convert the crash coordinates to points and then we checked which MODZCTA polygon each point fell inside - that's our "neighborhood". If the crash didn't have coordinates, I just used the ZIP code that was typed into the crash report.
+
+We then needed to match the accidents to road characteristics. Again with the help of Claude, we matched each crash point to the nearest street. Then I grouped road types into regular streets, highways/ramps, and bridges/tunnels. I also split the speed limit into 25 mph or less versus 30 mph or more.
+
+Lastly, I removed rows that were missing any of the model's variables. Our final model sample was 91,531 people - 9,241 were severely injured and 903 killed.
+
+```{r}
+#| label: build
+rd <- \(f) read_csv(path(DATA_DIR, f), col_types = cols(.default = col_character()))
+persons  <- rd("persons_ped_bike.csv")
+crashes  <- rd("crashes.csv")
+acs      <- read_csv(path(DATA_DIR, "acs_zcta_2023.csv"), show_col_types = FALSE)
+nfh      <- rd("nfh.csv")
+modzcta  <- st_read(path(DATA_DIR, "modzcta.gpkg"), quiet = TRUE)
+centerline <- st_read(path(DATA_DIR, "centerline.gpkg"), quiet = TRUE)
+puma     <- st_read(path(DATA_DIR, "puma_ny_2010.gpkg"), quiet = TRUE)
+
+dq <- list()  # data-quality counts
+
+# 1. Persons: pedestrians and cyclists ---------------------------------------
+dq$persons_raw <- nrow(persons)
+persons <- distinct(persons, unique_id, .keep_all = TRUE)
+dq$persons_dedup <- nrow(persons)
+dq$person_injury <- count(persons, person_injury)
+
+serious_complaints <- c("Fracture - Distorted - Dislocation", "Fracture - Dislocation",
+                        "Internal", "Concussion", "Severe Bleeding", "Severe Lacerations",
+                        "Crush Injuries", "Amputation", "Paralysis",
+                        "Moderate Burn", "Severe Burn")
+serious_status <- c("Unconscious", "Semiconscious", "Apparent Death")
+
+persons <- persons |>
+  filter(person_injury %in% c("Injured", "Killed")) |>
+  mutate(
+    killed  = as.integer(person_injury == "Killed"),
+    severe  = as.integer(killed == 1 |
+                           complaint %in% serious_complaints |
+                           emotional_status %in% serious_status),
+    age     = suppressWarnings(as.numeric(person_age)),
+    age     = if_else(age < 0 | age > 100, NA_real_, age),
+    age_grp = cut(age, c(-Inf, 17, 34, 49, 64, Inf),
+                  labels = c("0-17", "18-34", "35-49", "50-64", "65+")),
+    age_grp = fct_na_value_to_level(age_grp, "Unknown"),
+    sex     = case_when(person_sex == "M" ~ "M", person_sex == "F" ~ "F",
+                        TRUE ~ "Unknown") |> factor(levels = c("M", "F", "Unknown")),
+    person_type = factor(person_type, levels = c("Pedestrian", "Bicyclist")),
+    ped_loc = case_when(
+      str_detect(ped_location, regex("at intersection", TRUE)) ~ "Intersection",
+      str_detect(ped_location, regex("not at intersection", TRUE)) ~ "Midblock",
+      TRUE ~ "Other/Unknown")
+  )
+dq$persons_injured_or_killed <- nrow(persons)
+dq$complaint_unknown <- sum(persons$complaint %in% c("Unknown", "Does Not Apply") | is.na(persons$complaint))
+
+# 2. Crashes ------------------------------------------------------------------
+dq$crashes_raw <- nrow(crashes)
+crashes <- crashes |>
+  distinct(collision_id, .keep_all = TRUE) |>
+  mutate(
+    lat  = as.numeric(latitude),
+    lon  = as.numeric(longitude),
+    coord_ok = !is.na(lat) & !is.na(lon) &
+      between(lat, 40.48, 40.93) & between(lon, -74.27, -73.68),
+    hour = as.integer(str_sub(crash_time, 1, str_locate(crash_time, ":")[, 1] - 1)),
+    time_band = cut(hour, c(-1, 5, 9, 15, 19, 23),
+                    labels = c("00-05", "06-09", "10-15", "16-19", "20-23")),
+    time_band = relevel(time_band, ref = "10-15"),
+    date = as.Date(str_sub(crash_date, 1, 10)),
+    year = factor(year(date)),
+    weekend = as.integer(wday(date, week_start = 1) >= 6),
+    n_veh = rowSums(!is.na(across(starts_with("vehicle_type_code")))),
+    n_veh_cat = case_when(n_veh <= 1 ~ "1", n_veh == 2 ~ "2", TRUE ~ "3+") |> factor(),
+    at_intersection = as.integer(!is.na(cross_street_name) & cross_street_name != ""),
+    zip5 = str_extract(zip_code, "^\\d{5}"),
+    borough = str_to_title(borough)
+  )
+
+# vehicle 1 body type from the crash record
+veh_class <- function(x) {
+  x <- str_to_lower(x)
+  case_when(
+    is.na(x) | x %in% c("", "unknown", "unk", "other") ~ "Unknown/Other",
+    str_detect(x, "bike|bicycle|scoot|moped|motorcycle|minibike|e-sk|motorbike|dirt") ~ "Two-wheeler",
+    str_detect(x, "pick") ~ "Pickup",
+    str_detect(x, "bus") ~ "Truck/Bus",
+    str_detect(x, "truck|tractor|dump|garbage|refuse|tank|flat|box|semi|cement|concrete|beverage|carry|stake|chassis|tow|fire|sanit|freight|deliv") ~ "Truck/Bus",
+    str_detect(x, "van") ~ "Van",
+    str_detect(x, "sport utility|suv|station wagon|wagon") ~ "SUV",
+    str_detect(x, "sedan|coupe|convertible|taxi|cab|limo|hatch|car") ~ "Car",
+    str_detect(x, "ambul") ~ "Truck/Bus",
+    TRUE ~ "Unknown/Other"
+  )
+}
+
+crashes <- crashes |>
+  mutate(
+    veh_raw   = vehicle_type_code1,
+    veh_class = factor(veh_class(veh_raw),
+                       levels = c("Car", "SUV", "Pickup", "Van", "Truck/Bus",
+                                  "Two-wheeler", "Unknown/Other")),
+    cf = str_to_lower(contributing_factor_vehicle_1),
+    contrib = case_when(
+      is.na(cf) | cf == "unspecified" ~ "Unspecified",
+      str_detect(cf, "yield") ~ "Failure to yield",
+      str_detect(cf, "inattention|distraction|cell|electronic|texting|outside car") ~ "Inattention",
+      str_detect(cf, "speed") ~ "Unsafe speed",
+      str_detect(cf, "alcohol|drugs|medication") ~ "Impairment",
+      str_detect(cf, "traffic control|red light") ~ "Disregarded control",
+      str_detect(cf, "pedestrian|bicyclist") ~ "Ped/cyclist error or confusion",
+      TRUE ~ "Other driver/vehicle"
+    ) |> factor() |> relevel(ref = "Unspecified")
+  )
+dq$crash_coord_ok_share <- mean(crashes$coord_ok)
+
+# 3. Join persons to crashes --------------------------------------------------
+d <- persons |>
+  select(unique_id, collision_id, person_type, killed, severe, age, age_grp, sex, ped_loc,
+         complaint, emotional_status) |>
+  left_join(crashes |> select(collision_id, lat, lon, coord_ok, hour, time_band, date, year,
+                              weekend, n_veh, n_veh_cat, at_intersection, zip5, borough,
+                              veh_class, veh_raw, contrib, on_street_name),
+            by = "collision_id")
+dq$persons_matched_to_crash <- sum(!is.na(d$date))
+d <- filter(d, !is.na(date))
+
+# 4. Neighborhood: MODZCTA by point-in-polygon, ZIP fallback ------------------
+modzcta <- modzcta |>
+  filter(modzcta != "99999") |>
+  st_make_valid() |>
+  st_transform(NY_CRS) |>
+  mutate(area_sqmi = as.numeric(st_area(geom)) / 27878400)
+
+pts <- d |>
+  filter(coord_ok) |>
+  distinct(collision_id, lat, lon) |>
+  st_as_sf(coords = c("lon", "lat"), crs = 4326, remove = FALSE) |>
+  st_transform(NY_CRS)
+
+pt_mz <- st_join(pts, modzcta |> select(modzcta), join = st_within) |>
+  st_drop_geometry() |>
+  distinct(collision_id, .keep_all = TRUE) |>
+  select(collision_id, modzcta_pt = modzcta)
+
+zip_to_mz <- modzcta |>
+  st_drop_geometry() |>
+  select(modzcta, zcta) |>
+  separate_rows(zcta, sep = ",\\s*") |>
+  distinct(zcta, .keep_all = TRUE)
+
+d <- d |>
+  left_join(pt_mz, by = "collision_id") |>
+  left_join(zip_to_mz, by = c("zip5" = "zcta")) |>
+  rename(modzcta_zip = modzcta) |>
+  mutate(
+    modzcta = coalesce(modzcta_pt, modzcta_zip),
+    geo_source = case_when(!is.na(modzcta_pt) ~ "coordinates",
+                           !is.na(modzcta_zip) ~ "zip_fallback",
+                           TRUE ~ "none")
+  )
+dq$geo_source <- count(d, geo_source)
+dq$pt_vs_zip_agree <- with(filter(d, !is.na(modzcta_pt), !is.na(modzcta_zip)),
+                           mean(modzcta_pt == modzcta_zip))
+
+# ACS ZCTA -> MODZCTA (population-weighted median income)
+acs_z <- acs |>
+  transmute(zcta = GEOID, med_income = med_incomeE, pop = popE,
+            hh_total = hh_totalE, hh_no_car = hh_no_carE,
+            pov_denom = pov_denomE, pov_below = pov_belowE)
+
+nbhd <- zip_to_mz |>
+  inner_join(acs_z, by = "zcta") |>
+  group_by(modzcta) |>
+  summarise(
+    med_income  = weighted.mean(med_income, pop, na.rm = TRUE),
+    pop         = sum(pop, na.rm = TRUE),
+    no_car_share = sum(hh_no_car, na.rm = TRUE) / sum(hh_total, na.rm = TRUE),
+    poverty_rate = sum(pov_below, na.rm = TRUE) / sum(pov_denom, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  left_join(modzcta |> st_drop_geometry() |> select(modzcta, area_sqmi), by = "modzcta") |>
+  mutate(pop_density = pop / area_sqmi,
+         med_income = if_else(is.nan(med_income), NA_real_, med_income))
+
+d <- left_join(d, nbhd, by = "modzcta")
+
+# NFH PUMA income (latest year), via point-in-PUMA
+nfh_latest <- nfh |>
+  mutate(year_published = as.integer(year_published),
+         nfh_income = as.numeric(median_income),
+         puma = str_pad(puma, 5, pad = "0")) |>
+  group_by(puma) |>
+  slice_max(year_published, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(puma, nfh_income, nfh_year = year_published)
+
+puma <- st_transform(puma, NY_CRS) |> select(puma = PUMACE10)
+pt_puma <- st_join(pts, puma, join = st_within) |>
+  st_drop_geometry() |>
+  distinct(collision_id, .keep_all = TRUE) |>
+  select(collision_id, puma)
+d <- d |>
+  left_join(pt_puma, by = "collision_id") |>
+  left_join(nfh_latest, by = "puma")
+
+# 5. Road: nearest centerline segment ------------------------------------------
+cl <- centerline |>
+  st_transform(NY_CRS) |>
+  mutate(
+    rw_type = as.integer(rw_type),
+    road_class = case_when(
+      rw_type == 1 ~ "Street",
+      rw_type %in% c(2, 9) ~ "Highway/ramp",
+      rw_type %in% c(3, 4) ~ "Bridge/tunnel",
+      TRUE ~ "Other"),
+    posted_speed = as.numeric(posted_speed),
+    lanes = as.numeric(number_travel_lanes),
+    truck_route = as.integer(!is.na(truck_route_type) & truck_route_type != "")
+  ) |>
+  filter(!road_class %in% "Other" | is.na(rw_type))
+
+road <- pts |>
+  select(collision_id) |>
+  st_join(cl |> select(road_class, posted_speed, lanes, truck_route),
+          join = st_nearest_feature) |>
+  st_drop_geometry()
+
+# borough: crash record, else from PUMA code (37 Bronx, 38 Manhattan, 39 SI, 40 Brooklyn, 41 Queens)
+d <- d |>
+  left_join(road, by = "collision_id") |>
+  mutate(
+    borough_puma = case_when(str_sub(puma, 1, 3) == "037" ~ "Bronx",
+                             str_sub(puma, 1, 3) == "038" ~ "Manhattan",
+                             str_sub(puma, 1, 3) == "039" ~ "Staten Island",
+                             str_sub(puma, 1, 3) == "040" ~ "Brooklyn",
+                             str_sub(puma, 1, 3) == "041" ~ "Queens"),
+    borough = coalesce(borough, borough_puma)
+  ) |>
+  mutate(
+    speed_cat = case_when(is.na(posted_speed) ~ NA_character_,
+                          posted_speed <= 25 ~ "<=25 mph", TRUE ~ "30+ mph") |> factor(),
+    lanes_cat = case_when(is.na(lanes) ~ NA_character_,
+                          lanes <= 1 ~ "1", lanes == 2 ~ "2",
+                          lanes <= 4 ~ "3-4", TRUE ~ "5+") |> factor(),
+    road_class = factor(road_class, levels = c("Street", "Highway/ramp", "Bridge/tunnel"))
+  )
+```
+
+### Data Quality Checks
+
+I ran a quick check on the joined data to make sure it was clean/usable before attempting any analysis. 94% of the people could be placed into a neighborhood using the crash coordinates, and 2.4% I could fix using their ZIP code - the last 3.6% I had to drop.
+
+```{r}
+#| label: dq-geo
+d |>
+  count(geo_source) |>
+  mutate(share = n / sum(n)) |>
+  gt() |>
+  fmt_number(n, decimals = 0) |>
+  fmt_percent(share, decimals = 1) |>
+  cols_label(geo_source = "Neighborhood assigned by", n = "People", share = "Share")
+```
+
+```{r}
+#| label: dq-cross-source
+cross <- d |>
+  filter(!is.na(med_income), !is.na(nfh_income)) |>
+  distinct(modzcta, puma, med_income, nfh_income)
+
+tibble(
+  check = c("Coordinates and ZIP code give the same MODZCTA",
+            "Correlation of log income: ACS (ZIP) vs. NFH (PUMA)",
+            "Crash coordinates inside NYC bounding box"),
+  value = c(dq$pt_vs_zip_agree,
+            cor(log(cross$med_income), log(cross$nfh_income)),
+            dq$crash_coord_ok_share)
+) |>
+  gt() |>
+  fmt_number(value, decimals = 3) |>
+  cols_label(check = "Check", value = "Value")
+```
+
+```{r}
+#| label: dq-income-scatter
+ggplot(cross, aes(x = nfh_income, y = med_income)) +
+  geom_point(alpha = 0.3) +
+  geom_abline(linetype = "dashed") +
+  scale_x_log10(labels = scales::dollar) +
+  scale_y_log10(labels = scales::dollar) +
+  labs(x = "NFH median income (PUMA)", y = "ACS median income (MODZCTA)")
+```
+
+
+## Exploratory Data Analysis
+
+Before I created any models, I looked at how severity of injury varies across the variables without any controls.
+
+```{r}
+#| label: eda-outcome
+d |>
+  group_by(person_type) |>
+  summarise(n = n(), severe = mean(severe), killed = mean(killed)) |>
+  gt() |>
+  fmt_number(n, decimals = 0) |>
+  fmt_percent(c(severe, killed), decimals = 1) |>
+  cols_label(person_type = "Person type", n = "Injured or killed",
+             severe = "Severe or fatal", killed = "Killed")
+```
+
+About 10% of injured pedestrians and cyclists had a severe or fatal injury, and about 1% were killed. Pedestrians fared a bit worse than cyclists - 1.4% were killed as opposed to only 0.5% for cyclists.
+
+```{r}
+#| label: eda-income
+d |>
+  filter(!is.na(med_income)) |>
+  mutate(income_quintile = ntile(med_income, 5)) |>
+  group_by(income_quintile) |>
+  summarise(n = n(), severe_share = mean(severe), .groups = "drop") |>
+  mutate(se = sqrt(severe_share * (1 - severe_share) / n)) |>
+  ggplot(aes(x = factor(income_quintile), y = severe_share)) +
+  geom_col(fill = "steelblue") +
+  geom_errorbar(aes(ymin = severe_share - 1.96 * se, ymax = severe_share + 1.96 * se),
+                width = 0.2) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Neighborhood median income quintile (1 = lowest)", y = "Severe or fatal share")
+```
+
+Severity and income have a strange relationship - it forms a U-shape. The lowest fifth of neighborhoods by income has the highest severe share (11.2%), the middle three are lower (9.3-9.8%), and the highest fifth by incomer rises (10.7%). One key note though is that the poorest fifth is in the Bronx, while the richest is in Manhattan. This means severity could possibly be influenced by the difference in characteristics of both boroughs.
+
+```{r}
+#| label: eda-density
+d |>
+  filter(!is.na(pop_density)) |>
+  mutate(density_quintile = ntile(pop_density, 5)) |>
+  group_by(density_quintile) |>
+  summarise(n = n(), severe = mean(severe), killed = mean(killed)) |>
+  gt() |>
+  fmt_number(n, decimals = 0) |>
+  fmt_percent(c(severe, killed), decimals = 2) |>
+  cols_label(density_quintile = "Density quintile (1 = least dense)", n = "People",
+             severe = "Severe or fatal", killed = "Killed")
+```
+
+Density on the other hand, shows two opposite trends. The share of severe injuries is highest in the densest neighborhoods (11.2% vs 9.9%), but the share of killed is the opposite - 1.39% in the lease dense areas and only 0.8% in the densest. This could be due to the fact that traffic in dense areas is much more congested and slow, so a crash can still cause injuries but are less likely to result in death.
+
+```{r}
+#| label: eda-road
+d |>
+  filter(!is.na(road_class), !is.na(speed_cat)) |>
+  group_by(road_class, speed_cat) |>
+  summarise(n = n(), severe_share = mean(severe), .groups = "drop") |>
+  ggplot(aes(x = road_class, y = severe_share, fill = speed_cat)) +
+  geom_col(position = "dodge") +
+  geom_text(aes(label = scales::comma(n)), position = position_dodge(0.9),
+            vjust = -0.4, size = 3) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Road type", y = "Severe or fatal share", fill = "Posted speed")
+```
+
+Road type shows us the largest differences in the data. About 28% of people hit on highways/ramps were severely injured and almost 14% were killed, compared to 10% and 0.9% on regular streets. One caveat is that only 634 people were hit on highways, so the percentages can be less accurate. Speed limits also showed a similar pattern - 4.9% of people hit on roads that were 30+ mph were killed, compared to only 0.9% on 25 mph or less.
+
+```{r}
+#| label: eda-map
+#| fig-height: 7
+map_df <- d |>
+  filter(!is.na(modzcta)) |>
+  group_by(modzcta) |>
+  summarise(n = n(), severe_share = mean(severe), .groups = "drop") |>
+  filter(n >= 50) |>
+  right_join(modzcta |> select(modzcta), by = "modzcta") |>
+  st_as_sf()
+
+ggplot(map_df) +
+  geom_sf(aes(fill = severe_share), colour = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(labels = scales::percent, na.value = "grey90") +
+  labs(fill = "Severe or fatal share\n(ZIP areas with 50+ cases)") +
+  theme_void()
+```
+
+<still need here>
+
+## Modeling
+
+Because the outcome is yes or no (severe or not), I decided to use logistic regression using glm(). The results of the model are reported as an odds ratio. Odds ratio of 1 means there's no difference, 2 means its doubled, and 0.5 means it's cut in half.
+
+I fit three nested models on the same sample - Model 1 includes only crash-level factors such as person type, age group, sex, time of day, weekend, year, vehicle type, contributing factor, number of vehicles, whether the crash was at an intersection, and borough. Model 2 then added neighborhood median income and population density. Model 3 then adds road type, speed limit, number of lanes, and the truck route. Finally, I refit Model 3 with death as the outcome, since factors that make a crash fatal may potentially differ from those that make it severe.
+
+```{r}
+#| label: model-data
+d_mod <- d |>
+  filter(!is.na(med_income), !is.na(pop_density), !is.na(time_band),
+         !is.na(road_class), !is.na(speed_cat), !is.na(lanes_cat), !is.na(borough)) |>
+  mutate(
+    income_10k  = med_income / 10000,   # per $10,000
+    density_10k = pop_density / 10000   # per 10,000 people per sq mi
+  )
+
+tibble(
+  sample = c("All injured/killed pedestrians and cyclists", "Model sample"),
+  n      = c(nrow(d), nrow(d_mod)),
+  severe = c(sum(d$severe), sum(d_mod$severe)),
+  killed = c(sum(d$killed), sum(d_mod$killed))
+) |>
+  gt() |>
+  fmt_number(c(n, severe, killed), decimals = 0) |>
+  cols_label(sample = "", n = "People", severe = "Severe or fatal", killed = "Killed")
+```
+
+```{r}
+#| label: models
+# Model 1: crash-level controls only
+m1 <- glm(severe ~ person_type + age_grp + sex + time_band + weekend + year +
+            veh_class + contrib + n_veh_cat + at_intersection + borough,
+          data = d_mod, family = binomial)
+
+# Model 2: + neighborhood income and density
+m2 <- update(m1, . ~ . + income_10k + density_10k)
+
+# Model 3: + road characteristics
+m3 <- update(m2, . ~ . + road_class + speed_cat + lanes_cat + truck_route)
+
+# Model 3 with killed as the outcome
+m3_killed <- update(m3, killed ~ .)
+
+models <- list(m1 = m1, m2 = m2, m3 = m3, m3_killed = m3_killed)
+
+or_table <- function(m, name) {
+  est <- coef(summary(m))
+  tibble(
+    model      = name,
+    term       = rownames(est),
+    odds_ratio = exp(est[, "Estimate"]),
+    conf.low   = exp(est[, "Estimate"] - 1.96 * est[, "Std. Error"]),
+    conf.high  = exp(est[, "Estimate"] + 1.96 * est[, "Std. Error"]),
+    p.value    = est[, "Pr(>|z|)"]
+  )
+}
+or_all <- imap_dfr(models, or_table)
+```
+
+### Model Comparison
+
+As we can see, adding neighborhood income and density did not improve the model. The AIC went slightly up from 57,925 to 57,927, and the likelihood-ratio test (which compared M1 and M2) has a p-value of 0.33, which is quite high and indicates likelihood due to random chance. However, adding the road variables lowered the AIC by about 115, and the the p-value was highly significant (p<.0001).
+
+```{r}
+#| label: model-fit
+lrt <- anova(m1, m2, m3, test = "Chisq")
+
+tibble(
+  model    = c("1: crash controls", "2: + income, density", "3: + road"),
+  AIC      = map_dbl(models[1:3], AIC),
+  deviance = lrt$Deviance,
+  df       = lrt$Df,
+  p.value  = lrt$`Pr(>Chi)`
+) |>
+  gt() |>
+  fmt_number(c(AIC, deviance), decimals = 1) |>
+  fmt_number(p.value, decimals = 4) |>
+  sub_missing(missing_text = "") |>
+  cols_label(model = "Model", deviance = "Deviance change", df = "df",
+             p.value = "LRT p-value")
+```
+
+To summarize this: once we know what happened after the crash, knowing the neighborhood adds almost nothing, whereas knowing the road adds a lot of value.
+
+### Odds Ratios
+
+The table and chart show the odds ratios for the neighborhood and road variables from Model 3, for both outcomes.
+
+```{r}
+#| label: or-table
+place_terms <- "income|density|road_class|speed_cat|lanes_cat|truck_route"
+
+or_all |>
+  filter(model %in% c("m3", "m3_killed"), str_detect(term, place_terms)) |>
+  mutate(ci = sprintf("%.2f (%.2f to %.2f)", odds_ratio, conf.low, conf.high)) |>
+  select(model, term, ci) |>
+  pivot_wider(names_from = model, values_from = ci) |>
+  gt() |>
+  cols_label(term = "Term", m3 = "Severe or fatal: OR (95% CI)",
+             m3_killed = "Killed: OR (95% CI)")
+```
+
+```{r}
+#| label: or-plot
+or_all |>
+  filter(model %in% c("m3", "m3_killed"), str_detect(term, place_terms)) |>
+  mutate(model = recode(model, m3 = "Severe or fatal", m3_killed = "Killed")) |>
+  ggplot(aes(x = odds_ratio, y = fct_rev(term), colour = model)) +
+  geom_vline(xintercept = 1, linetype = "dashed") +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high),
+                  position = position_dodge(width = 0.5)) +
+  scale_x_log10() +
+  labs(x = "Odds ratio (95% CI, log scale)", y = NULL, colour = "Outcome")
+```
+
+Neighborhood income has an odds ratio of 1.00 per $10,000 for severe injury and 0.99 for death. That U-shape that was seen in the raw data disappears once crash factors and borough are controlled for. Density is also close to 1 for severe injury, while death is just slightly below at 0.97.
+
+Like expected, road type gives us the strongest result. Being hit on a highway/ramp multiplies the odds of a severe injury by about 3.1% and the odds of death by about 10.8%, which is a large effect.
+
+Speed limit only mattered for deaths - roads above 30 mph have about the same odds of severe injury as slower road, but 1.67 times the odds of death. I also found that wider roads are also somewhat worse. 3-4 lanes raises the odds of death by 11% and 5 or more lands to about 59%.
+
+## Discussion
+
+### Answer to the Specific Question
+
+I definitely have a mixed answer to my specific question. Neighborhood characteristics like median income and population density do not predict injury severity once crash-level factors are taken into account. Road characteristics do, however. Crashes on highways/ramps, roads with higher speed limits, and roads with more lanes are more likely to be fatal. So place does matter, but not the neighborhood itself, more so the road type.
+
+### Limitations
+
+I would like to mention some of the limitations of this analysis. First, injury severity is judged by a police officer at the scene, not from medical records - some injuries could easily be misclassified. Second would be that neighborhood income describes the area where the crash happened, not the person who was hit, who may live somewhere else entirely. Third, the ACS income values are a single 2019-2023 snapshot applied to every year of crashes (didn't have 2024-25 data). Lastly, Claude may have made a few mistakes in matching a crash to its nearest street, since some highways may be above a street underpass, etc.
+
+## Conclusion
+
+After controlling for crash-level factors, the neighborhood a crash happens in does not predict how badly a pedestrian/cyclist is hurt, however the road it occurs on does. The clearest result is that being hit on a highway/ramp is associated with roughly ten times the odds of death. I believe for future work/continuation we could add traffic volume data to potentially measure the risk per trip.

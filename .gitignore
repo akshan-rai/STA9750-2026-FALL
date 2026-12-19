@@ -8,3 +8,7 @@
 
 # Mini-Project 03 cached data (large; re-downloaded by mp03.qmd)
 data/mp03/
+
+# SQ5 cached data
+data/sq5/
+.DS_Store
